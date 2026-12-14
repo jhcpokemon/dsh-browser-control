@@ -46,9 +46,96 @@ let lastError = null;
  *  until they click 立即连接 again. Reset on browser restart. */
 let manualDisconnect = false;
 
+/**
+ * Stable browser-profile identity (v1.8.0).
+ *
+ * Every profile gets its own id on first start, stored in `chrome.storage.local`.
+ * The id must survive browser restarts and extension reloads — that is the whole
+ * point: it is the routing key the bridge uses to tell two profiles apart, so
+ * re-minting one on every start would silently merge them.
+ *
+ * The label is what the user types in the popup ("work", "personal"). It is a
+ * convenience for humans and models, never the key: renaming must not change
+ * routing, so the id stays.
+ *
+ * No new permission is needed — `storage` was already declared. Identity is for
+ * routing, not a security boundary; if storage is unreadable we degrade to an
+ * in-memory id rather than refusing to connect.
+ */
+const INSTANCE_STORAGE_KEY = 'instance';
+let instance = null;
+/** In-flight identity load, so two concurrent callers cannot mint two ids. */
+let instanceLoading = null;
+
+/** `crypto.randomUUID` when available, else a timestamp+random fallback. */
+function freshInstanceId() {
+	try { return crypto.randomUUID(); } catch { /* fall through */ }
+	const rand = () => Math.random().toString(16).slice(2, 10);
+	return `${Date.now().toString(16)}-${rand()}-${rand()}`;
+}
+
+/**
+ * Load (or mint once and persist) this profile's identity. Memoised: the id is
+ * written at most once per profile, and concurrent callers share one load.
+ */
+async function loadInstance() {
+	if (instance !== null) return instance;
+	if (instanceLoading !== null) return instanceLoading;
+	instanceLoading = (async () => {
+		let stored = null;
+		try {
+			const got = await chrome.storage.local.get([INSTANCE_STORAGE_KEY]);
+			stored = got && got[INSTANCE_STORAGE_KEY] ? got[INSTANCE_STORAGE_KEY] : null;
+		} catch { /* 存储读不出来就退化成内存身份，连接照旧 */ }
+		const label = stored && typeof stored.label === 'string' ? stored.label.trim() : '';
+		const existingId = stored && typeof stored.id === 'string' && stored.id.trim().length > 0 ? stored.id.trim() : null;
+		if (existingId !== null) {
+			instance = { id: existingId, label };
+			return instance;
+		}
+		const minted = { id: freshInstanceId(), label };
+		try { await chrome.storage.local.set({ [INSTANCE_STORAGE_KEY]: minted }); } catch { /* 内存 id 照用 */ }
+		instance = minted;
+		return instance;
+	})().finally(() => { instanceLoading = null; });
+	return instanceLoading;
+}
+
+/** Rename this profile. The id deliberately does not change. */
+async function setInstanceLabel(raw) {
+	const label = typeof raw === 'string' ? raw.trim().slice(0, 60) : '';
+	const current = await loadInstance();
+	instance = { id: current.id, label };
+	try { await chrome.storage.local.set({ [INSTANCE_STORAGE_KEY]: instance }); } catch { /* 内存里已经改好 */ }
+	return instance;
+}
+
 /** Tab ids we hold a persistent debugger attachment on. Detach only on
  *  explicit disconnect, tab close, or DevTools stealing the tab. */
 const attachedTabs = new Set();
+
+/**
+ * Snapshot generation per tab (v1.8.2). Map<tabId, number>.
+ *
+ * Why: refs are page state written as a DOM attribute, and every new snapshot clears
+ * them all and renumbers from e1. So a ref handed out by snapshot #1 silently starts
+ * meaning a *different element* the moment snapshot #2 runs — a click by a stale ref
+ * lands somewhere the caller never looked at. Stamping the generation into the
+ * attribute value (`g2:e3`) makes a stale ref fail to resolve instead, and lets the
+ * service worker turn that into "that ref belongs to snapshot #1, current is #2".
+ *
+ * Plain `data-dsh-ref="e3"` (what a plugin older than 1.8.2 sends) is still accepted
+ * and resolved against the *current* generation, so upgrading the extension alone
+ * never breaks an older plugin.
+ */
+const refGenerations = new Map();
+
+/** Next generation for a tab; the first snapshot on a tab is #1. */
+function nextRefGeneration(tabId) {
+	const generation = (refGenerations.get(tabId) ?? 0) + 1;
+	refGenerations.set(tabId, generation);
+	return generation;
+}
 
 /** Per-tab ring buffer of CDP `Runtime.consoleAPICalled` entries since attach.
  *  Map<tabId, Array<entry>>. Entries are capped at 500 per tab; older entries
@@ -186,7 +273,9 @@ function connect() {
 		lastError = null;
 		setState('open');
 		startHeartbeat();
-		sendHello();
+		// fire-and-forget: `send` is a no-op once the socket is gone, and a failure to
+		// announce must never leave an unhandled rejection in the service worker.
+		sendHello().catch((err) => { lastError = String((err && err.message) || err); });
 	};
 	sock.onmessage = (ev) => {
 		if (sock !== ws || typeof ev.data !== 'string') return;
@@ -226,15 +315,24 @@ function stopHeartbeat() {
 	if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
 }
 
-function sendHello() {
+async function sendHello() {
 	const ua = navigator.userAgent;
 	const name = /Edg\//.test(ua) ? 'edge' : /Chrome\//.test(ua) ? 'chrome' : 'chromium';
 	const versionMatch = ua.match(/(?:Edg|Chrome)\/([\d.]+)/);
 	helloInfo = { name, version: versionMatch ? versionMatch[1] : 'unknown', ua };
+	// Wait for identity before announcing: a hello without it would put this browser
+	// into the bridge's anonymous `legacy` slot, where a second profile would replace
+	// it instead of coexisting. Identity has to be in the FIRST frame.
+	const who = await loadInstance();
 	// 能力清单（v1.7.2）：把命令面原样报给桥，插件据此做能力对账——
 	// 缺什么、要不要重装扩展，由系统说话而不是让调用撞上 unknown command 再猜。
 	// 老插件不认识这个字段会直接忽略；本字段缺失时插件按版本静态映射兜底。
-	send({ type: 'hello', client: 'dsh-browser-extension', version: EXT_VERSION, protocol: PROTOCOL_VERSION, browser: helloInfo, capabilities: Object.keys(COMMANDS) });
+	// 实例身份（v1.8.0）：老插件同样忽略；新插件按 id 建连接表。
+	send({
+		type: 'hello', client: 'dsh-browser-extension', version: EXT_VERSION, protocol: PROTOCOL_VERSION,
+		browser: helloInfo, capabilities: Object.keys(COMMANDS),
+		instance: { id: who.id, label: who.label },
+	});
 }
 
 /* Alarm keeps the SW alive for reconnect even without user events. */
@@ -269,31 +367,54 @@ const HARD_LOCK_UNREADABLE_MARKER = 'browser-lock-unreadable:';
 let hardLocked = false;
 let hardLockLoaded = false;
 let hardLockReason = 'user';
+/** Bumped by every popup toggle, so an in-flight storage read cannot overwrite it. */
+let hardLockGeneration = 0;
+/** Shared in-flight read; concurrent commands await the same one. */
+let hardLockSync = null;
 
 /** Read the persisted flag once per worker lifetime. */
 async function syncHardLock() {
 	if (hardLockLoaded) return;
-	try {
-		const stored = await chrome.storage.local.get([HARD_LOCK_KEY]);
-		hardLocked = stored[HARD_LOCK_KEY] === true;
-		hardLockReason = 'user';
-		hardLockLoaded = true;
-	} catch (err) {
-		// 读不到锁的状态时按「锁着」处理。panic switch 唯一的失败方式就是「以为锁着
-		// 其实没锁」，而 fail-open 恰好是那种失败；这里宁可让模型多做一次询问。
-		// 不置 hardLockLoaded：下一条命令再读一次，存储恢复后自愈。
-		// 用户仍然能解：弹窗那条通道走的是内存里的 setHardLock，不依赖这次读。
-		hardLocked = true;
-		hardLockReason = 'unreadable';
-		lastError = `读取本地锁失败，已按「锁定」处理：${err.message}`;
-	}
-	// A worker that came back after eviction has not painted the badge yet; do it
-	// now so "locked" is visible before the first command rather than after it.
-	if (hardLocked) setState(wsState);
+	// Two commands can arrive at once (the bridge dispatches without awaiting), so
+	// they must share ONE read instead of each reading and each assigning.
+	if (hardLockSync !== null) return hardLockSync;
+	const generationAtStart = hardLockGeneration;
+	hardLockSync = (async () => {
+		try {
+			const stored = await chrome.storage.local.get([HARD_LOCK_KEY]);
+			// The read is a snapshot of the value *at read time*. If the user toggled the
+			// lock in the popup while it was in flight, their decision is newer than this
+			// answer and must win. Without this check the stale value overwrites it and the
+			// panic switch silently flips — and failing open is the only way this feature
+			// can fail that matters.
+			if (generationAtStart !== hardLockGeneration) return;
+			hardLocked = stored[HARD_LOCK_KEY] === true;
+			hardLockReason = 'user';
+			hardLockLoaded = true;
+		} catch (err) {
+			if (generationAtStart !== hardLockGeneration) return;
+			// 读不到锁的状态时按「锁着」处理。panic switch 唯一的失败方式就是「以为锁着
+			// 其实没锁」，而 fail-open 恰好是那种失败；这里宁可让模型多做一次询问。
+			// 不置 hardLockLoaded：下一条命令再读一次，存储恢复后自愈。
+			// 用户仍然能解：弹窗那条通道走的是内存里的 setHardLock，不依赖这次读。
+			hardLocked = true;
+			hardLockReason = 'unreadable';
+			lastError = `读取本地锁失败，已按「锁定」处理：${err.message}`;
+		} finally {
+			hardLockSync = null;
+		}
+		// A worker that came back after eviction has not painted the badge yet; do it
+		// now so "locked" is visible before the first command rather than after it.
+		if (hardLocked) setState(wsState);
+	})();
+	return hardLockSync;
 }
 
 /** Persist and apply the lock; called only from the popup message handler. */
 async function setHardLock(locked) {
+	// Bump first: any read that is still in flight belongs to an older decision and
+	// will discard its own answer when it lands.
+	hardLockGeneration += 1;
 	hardLocked = Boolean(locked);
 	hardLockLoaded = true;
 	hardLockReason = 'user';
@@ -812,7 +933,72 @@ async function runCommand(command, params) {
 	//（页面一导航浮层就没了，那时把存储里那条清掉并放行，不许假装还挡着）。
 	const held = await holdRefusalFor(command, params);
 	if (held !== null) throw new Error(held);
-	return handler(params);
+	return handler(await withFreshRefs(command, params));
+}
+
+/** Selector-bearing fields per command; only these are ever rewritten. */
+const REF_SELECTOR_FIELDS = {
+	click: ['selector'], input: ['selector'], find: ['selector'], wait: ['selector'], upload: ['selector'],
+	drag: ['from', 'to'],
+};
+
+const GEN_REF_SELECTOR = /^\[data-dsh-ref="g(\d+):(e\d+)"\]$/i;
+const PLAIN_REF_SELECTOR = /^\[data-dsh-ref="(e\d+)"\]$/i;
+
+/**
+ * Resolve ref selectors against the current snapshot generation (v1.8.2).
+ *
+ * Two jobs, both about the fact that a ref is page state that every snapshot renumbers:
+ *
+ *  - a ref carrying an **older** generation is refused here, before anything is sent,
+ *    with an error that says which snapshot it came from. Silent wrong-element clicks
+ *    are the failure this exists to prevent, so it must not fall through to the page
+ *    and come back as a vague "element not found".
+ *  - a **bare** `e3` (a plugin older than 1.8.2) is rewritten to the current
+ *    generation, which is exactly the old meaning. Upgrading the extension alone
+ *    therefore never breaks an older plugin.
+ *
+ * Only runs when a ref-shaped selector is actually present, so the common CSS path
+ * pays nothing (no extra tab resolution).
+ */
+async function withFreshRefs(command, params) {
+	const fields = REF_SELECTOR_FIELDS[command];
+	if (fields === undefined || params === null || typeof params !== 'object') return params;
+	const hasRef = fields.some((field) => {
+		const value = field === 'from' || field === 'to' ? params[field] && params[field].selector : params[field];
+		return typeof value === 'string' && /\[data-dsh-ref=/.test(value);
+	});
+	if (!hasRef) return params;
+	const tab = await resolveTab(params.tabId);
+	const current = refGenerations.get(tab.id);
+	const rewrite = (selector) => {
+		const s = String(selector);
+		const generated = GEN_REF_SELECTOR.exec(s);
+		if (generated) {
+			if (current === undefined) return s; // nothing snapshotted on this tab: let the page answer
+			const requested = Number(generated[1]);
+			if (requested === current) return s;
+			throw new Error(
+				`stale ref: ${generated[2]} belongs to snapshot #${requested} on tab ${tab.id}, but the current snapshot is #${current} — `
+				+ 'a later snapshot reassigned the ref numbers (another agent may have taken one). Re-run browser_snapshot and use the new refs; nothing was sent.',
+			);
+		}
+		const plain = PLAIN_REF_SELECTOR.exec(s);
+		if (plain && current !== undefined) return `[data-dsh-ref="g${current}:${plain[1]}"]`;
+		return s;
+	};
+	const out = { ...params };
+	for (const field of fields) {
+		if (field === 'from' || field === 'to') {
+			const target = out[field];
+			if (target && typeof target === 'object' && typeof target.selector === 'string' && /\[data-dsh-ref=/.test(target.selector)) {
+				out[field] = { ...target, selector: rewrite(target.selector) };
+			}
+		} else if (typeof out[field] === 'string' && /\[data-dsh-ref=/.test(out[field])) {
+			out[field] = rewrite(out[field]);
+		}
+	}
+	return out;
 }
 
 /* ------------------------------------------------------------ tab helpers */
@@ -1066,13 +1252,25 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 		};
 		dialogLog.push(entry);
 		if (dialogLog.length > 50) dialogLog.shift();
-		if (dialogPolicy === 'manual') return;
+		if (dialogPolicy === 'manual') {
+			// Left open on purpose: remember that this tab's renderer is now frozen, so the
+			// next command can name the real cause instead of timing out mysteriously.
+			openDialogs.add(tabId);
+			return;
+		}
+		openDialogs.delete(tabId);
 		chrome.debugger.sendCommand(
 			{ tabId },
 			'Page.handleJavaScriptDialog',
 			{ accept: dialogPolicy === 'accept', promptText: params.defaultPrompt },
 			() => void chrome.runtime.lastError,
 		);
+		return;
+	}
+	if (method === 'Page.javascriptDialogClosed') {
+		// The user answered it in the browser (or the page navigated away). Forgetting
+		// this would keep blaming a dialog for every later timeout on the tab.
+		openDialogs.delete(tabId);
 		return;
 	}
 	if (method === 'Runtime.consoleAPICalled') {
@@ -1207,9 +1405,51 @@ chrome.debugger.onDetach.addListener((source) => {
  * re-attach before the same error surfaced anyway. */
 const DETACHED_RE = /not attached|Detached while handling|Inspected target navigated or closed/i;
 
-function dbgSend(tabId, method, params) {
+/**
+ * Per-CDP-call deadline (v1.8.4).
+ *
+ * Most commands are single-shot reads or a short burst of input, so this only has to
+ * be long enough for a heavy page to answer one call — far below the bridge's 60s
+ * ceiling, which is what used to surface instead. `cmdWait` sets its own much tighter
+ * per-attempt slice, so it does not depend on this value.
+ */
+const DBG_TIMEOUT_MS = 10_000;
+
+/**
+ * Tabs whose renderer currently has an **unanswered** native dialog (v1.8.4).
+ * `policy:"manual"` deliberately leaves the dialog open, which freezes the renderer:
+ * every subsequent `Runtime.evaluate` just queues. Knowing this lets a command fail
+ * with the actual cause instead of a generic timeout.
+ */
+const openDialogs = new Set();
+
+function dbgSend(tabId, method, params, timeoutMs = DBG_TIMEOUT_MS) {
 	return new Promise((resolve, reject) => {
+		let settled = false;
+		// A renderer blocked by a native dialog never answers `Runtime.evaluate`, and
+		// without this deadline the command hung until the bridge's own 60s ceiling —
+		// reported as an opaque bridge timeout, indistinguishable from a dead link.
+		//
+		// The timer deliberately does NOT go through the detach path: a timeout must
+		// never trigger withCDP's replay, because replaying a partially-applied command
+		// fires its side effects twice (see the note on withCDP).
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			// Name the likely cause when we know it. A frozen renderer has exactly one
+			// common cause here, and "answer the dialog" is actionable where "timed out"
+			// is not.
+			const blocked = openDialogs.has(tabId);
+			const error = new Error(blocked
+				? `${method} did not answer within ${timeoutMs}ms — an unanswered native dialog is blocking this tab's renderer (dialog policy "manual"). Run browser_dialog policy:"accept" (or "dismiss") to release it, then retry.`
+				: `${method} did not answer within ${timeoutMs}ms`);
+			error.code = 'cdp_timeout';
+			reject(error);
+		}, timeoutMs);
 		chrome.debugger.sendCommand({ tabId }, method, params ?? {}, (res) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
 			const err = chrome.runtime.lastError;
 			if (!err) { resolve(res); return; }
 			if (DETACHED_RE.test(err.message)) {
@@ -2811,10 +3051,12 @@ function throwFrameError(error) {
 
 /** DOM mode: stamp `data-dsh-ref` on everything matching the selector list, across same-origin frames. */
 async function snapshotViaDom(send, tab, limit) {
+	const generation = nextRefGeneration(tab.id);
 	const payload = await send('Runtime.evaluate', {
 		expression: `(() => {
 			const H = (${pageFrameHelpers.toString()})();
 			const ATTR = 'data-dsh-ref';
+			const GEN = ${generation};
 			const clip = ${CLIP_FN_SOURCE};
 			const walked = H.walkDocs(document);
 			for (const entry of walked.docs) {
@@ -2835,7 +3077,9 @@ async function snapshotViaDom(send, tab, limit) {
 				const r = el.getBoundingClientRect();
 				if (r.width === 0 && r.height === 0) continue;
 				const ref = 'e' + (++n);
-				el.setAttribute(ATTR, ref);
+				/* Attribute carries the generation; the payload keeps the bare ref, so what
+				   the model sees is unchanged. */
+				el.setAttribute(ATTR, 'g' + GEN + ':' + ref);
 				const win = el.ownerDocument && el.ownerDocument.defaultView;
 				const isField = !!(win && ((win.HTMLInputElement && el instanceof win.HTMLInputElement)
 					|| (win.HTMLTextAreaElement && el instanceof win.HTMLTextAreaElement)));
@@ -2854,7 +3098,7 @@ async function snapshotViaDom(send, tab, limit) {
 					...(frame === undefined ? {} : { frame }),
 				});
 			}
-			return { tabId: ${tab.id}, title: document.title, url: location.href, total: nodes.length, items,
+			return { tabId: ${tab.id}, title: document.title, url: location.href, total: nodes.length, generation: GEN, items,
 				...(walked.crossOrigin > 0 ? { crossOriginFrames: walked.crossOrigin } : {}) };
 		})()`,
 		awaitPromise: false, returnByValue: true, userGesture: true,
@@ -2916,6 +3160,7 @@ const AX_STAMP_FN = 'function(ref){'
 async function snapshotViaAx(send, tab, limit) {
 	await send('DOM.enable').catch(() => {});
 	await send('Accessibility.enable').catch(() => {});
+	const generation = nextRefGeneration(tab.id);
 	// Clear refs from a previous snapshot first: a stale attribute would otherwise
 	// let an old ref click whatever is on screen now. Same-origin frames are
 	// stamped too, so they have to be cleared too.
@@ -2953,7 +3198,8 @@ async function snapshotViaAx(send, tab, limit) {
 		let call = null;
 		try {
 			call = await send('Runtime.callFunctionOn', {
-				objectId, functionDeclaration: AX_STAMP_FN, arguments: [{ value: ref }], returnByValue: true,
+				// The DOM attribute gets `g<gen>:e<n>`; the model-facing ref stays `e<n>`.
+				objectId, functionDeclaration: AX_STAMP_FN, arguments: [{ value: 'g' + generation + ':' + ref }], returnByValue: true,
 			});
 		} catch {
 			skipped.unresolved += 1;
@@ -2987,16 +3233,52 @@ async function snapshotViaAx(send, tab, limit) {
 		total: candidates.length - skipped.ownOverlay,
 		ax: { nodes: nodes.length, candidates: candidates.length, ...skipped },
 		items,
+		generation,
 		...(pageInfo.crossOriginFrames > 0 ? { crossOriginFrames: pageInfo.crossOriginFrames } : {}),
 		limitedTo: limit,
 	};
+}
+
+/**
+ * Per-tab snapshot chain.
+ *
+ * Snapshot = "clear all refs, then stamp a freshly numbered set", and commands are
+ * dispatched concurrently, so two snapshots on one tab would interleave those two
+ * phases. The observable damage is duplicate `data-dsh-ref` values across elements,
+ * which turns a ref click into a coin flip. Serialising per tab makes the pair atomic.
+ *
+ * Rejections are swallowed into the chain so one failed snapshot cannot wedge the tab
+ * forever; the caller still gets the real rejection through the returned promise.
+ */
+const snapshotChains = new Map();
+
+function withSnapshotLock(tabId, run) {
+	const previous = snapshotChains.get(tabId) ?? Promise.resolve();
+	const mine = previous.then(run, run);
+	// `tail` never rejects, so a failed snapshot cannot wedge the tab's chain forever;
+	// the caller still gets the real rejection through `mine`.
+	const tail = mine.then(() => {}, () => {});
+	snapshotChains.set(tabId, tail);
+	void tail.then(() => {
+		// Leave nothing behind once this was the last one, so closed tabs do not leak.
+		if (snapshotChains.get(tabId) === tail) snapshotChains.delete(tabId);
+	});
+	return mine;
 }
 
 async function cmdSnapshot(params) {
 	const tab = await resolveTab(params.tabId);
 	const limit = Math.min(200, Math.max(1, Number(params.limit) || 120));
 	const wantAx = String(params.mode ?? params.source ?? 'dom').toLowerCase() === 'ax';
-	return withCDP(tab.id, async (send) => {
+	// Serialised per tab. A snapshot is "clear every ref, then stamp a fresh numbered set",
+	// and the bridge dispatches commands without awaiting, so two of them can interleave:
+	// A clears, B clears, then A stamps e1 and B stamps e1 on a *different* element. The
+	// page is then left holding duplicate `data-dsh-ref="e1"` values, and clicking a ref
+	// picks whichever one `querySelector` happens to return first — a wrong-element click
+	// produced entirely by timing. This is the "快照串行" half of the deferred list; the
+	// "ref 代次" half (making a ref from an older snapshot fail loudly instead of silently
+	// resolving to a renumbered one) is still open, see CHANGELOG.
+	return withSnapshotLock(tab.id, () => withCDP(tab.id, async (send) => {
 		await send('Runtime.enable').catch(() => {});
 		if (!wantAx) return snapshotViaDom(send, tab, limit);
 		try {
@@ -3010,7 +3292,7 @@ async function cmdSnapshot(params) {
 			payload.axFallback = String((error && error.message) || error);
 			return payload;
 		}
-	});
+	}));
 }
 
 const COMMANDS = {
@@ -3053,15 +3335,53 @@ async function cmdWait(params) {
 	}
 	return withCDP(tab.id, async (send) => {
 		const started = Date.now();
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+		// One evaluate must answer within this slice, otherwise the page is treated as
+		// not answering (a native dialog with policy `manual` blocks the renderer, so
+		// Runtime.evaluate simply never returns).
+		const ATTEMPT_SLICE_MS = 1000;
+		const BLOCKED = Symbol('blocked');
+		let unresponsive = 0;
 		for (;;) {
-			const res = await send('Runtime.evaluate', {
-				expression: condition,
-				awaitPromise: false, returnByValue: true, userGesture: true,
-			}).catch(() => ({ result: { value: false } }));
+			// Re-checked every iteration (v1.8.3): a wait can run for two minutes, and the
+			// panic switch is only credible if pressing it also stops what is already
+			// running. Without this the wait kept polling and then returned `{waited}` as
+			// if nothing had happened — the user froze the browser and it carried on.
+			if (hardLocked) throw new Error(hardLockRefusal('wait'));
+			const remaining = timeoutMs - (Date.now() - started);
+			if (remaining <= 0) throw new Error(`wait timeout after ${timeoutMs}ms`);
+			const res = await Promise.race([
+				send('Runtime.evaluate', {
+					expression: condition,
+					awaitPromise: false, returnByValue: true, userGesture: true,
+				}).catch(() => ({ result: { value: false } })),
+				sleep(Math.min(ATTEMPT_SLICE_MS, remaining)).then(() => BLOCKED),
+			]);
+			if (res === BLOCKED) {
+				// Never block on a renderer that is not answering: give up after two
+				// unanswered slices instead of hanging until the bridge's own timeout, and
+				// say why, because "wait hangs forever" is otherwise indistinguishable
+				// from a slow page.
+				unresponsive += 1;
+				// Budget exhausted first is the MORE accurate report: the caller's own
+				// timeout did elapse. Which of these two wins used to depend on a ~1ms race
+				// between the second slice and the budget check, so the same call could
+				// report either message (CI and a local run disagreed on exactly that).
+				// Checking the budget first makes the outcome deterministic.
+				if (Date.now() - started >= timeoutMs) throw new Error(`wait timeout after ${timeoutMs}ms`);
+				if (unresponsive >= 2) {
+					throw new Error(
+						`wait: the page did not answer ${unresponsive} times (~${ATTEMPT_SLICE_MS}ms each) — a native dialog is probably blocking the renderer `
+						+ '(policy "manual" keeps dialogs open). This wait touched nothing; answer the dialog (browser_dialog policy "accept"), then retry.',
+					);
+				}
+				continue;
+			}
+			unresponsive = 0;
 			if (res.exceptionDetails) throw new Error(`wait condition error: ${res.exceptionDetails.text}`);
 			if (res.result.value === true) return { tabId: tab.id, waited: Date.now() - started };
 			if (Date.now() - started >= timeoutMs) throw new Error(`wait timeout after ${timeoutMs}ms`);
-			await new Promise((r) => setTimeout(r, 50));
+			await sleep(50);
 		}
 	});
 }
@@ -3077,16 +3397,49 @@ async function cmdDialogPolicy(params) {
 		const p = String(params.policy);
 		if (!['accept', 'dismiss', 'manual'].includes(p)) throw new Error(`invalid dialog policy: ${p}`);
 		dialogPolicy = p;
+		// Switching policy is also how a stuck "manual" dialog gets released: answer
+		// whatever is currently open on every tab we know is blocked, so the caller does
+		// not have to reload the page to get its renderer back.
+		if (p !== 'manual' && openDialogs.size > 0) {
+			for (const tabId of [...openDialogs]) {
+				await new Promise((resolve) => {
+					chrome.debugger.sendCommand(
+						{ tabId },
+						'Page.handleJavaScriptDialog',
+						{ accept: p === 'accept' },
+						() => { void chrome.runtime.lastError; resolve(); },
+					);
+				});
+				openDialogs.delete(tabId);
+			}
+		}
 	}
-	return { policy: dialogPolicy, recent: dialogLog.slice(-10) };
+	return { policy: dialogPolicy, recent: dialogLog.slice(-10), blockedTabs: [...openDialogs] };
 }
 
 /* ------------------------------------------------------------ popup link */
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	if (msg?.type === 'bridgeStatus') {
-		sendResponse({ state: wsState, cfg, helloInfo, lastError, locked: hardLocked, lockReason: hardLocked ? hardLockReason : 'none' });
-		return false;
+		// Identity is loaded by now (init awaits it); the await keeps the popup honest
+		// on the very first open, when the service worker may still be starting.
+		loadInstance().then((who) => {
+			sendResponse({ state: wsState, cfg, helloInfo, lastError, locked: hardLocked, lockReason: hardLocked ? hardLockReason : 'none', instance: who });
+		}).catch(() => {
+			sendResponse({ state: wsState, cfg, helloInfo, lastError, locked: hardLocked, lockReason: hardLocked ? hardLockReason : 'none' });
+		});
+		return true;
+	}
+	if (msg?.type === 'instanceSetLabel') {
+		// Rename is announced on the SAME socket: the id does not change, so the bridge
+		// updates the label in place instead of treating it as a new browser.
+		setInstanceLabel(msg.label)
+			.then(async (who) => {
+				await sendHello();
+				sendResponse({ instance: who });
+			})
+			.catch((err) => sendResponse({ error: String((err && err.message) || err) }));
+		return true;
 	}
 	if (msg?.type === 'lockSet') {
 		// The lock is set from the popup only (see the local-lock section): this
@@ -3119,6 +3472,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 async function init() {
 	await loadConfig();
+	// 身份先落盘再连：hello 必须第一帧就带 id，否则这个 profile 会落进桥的
+	// legacy 单槽，第二个 profile 一上来就把它替换掉（多实例共存的前提）。
+	await loadInstance();
 	// 先把本地锁读出来再连：service worker 被回收后重新唤醒时，如果只有第一条命令
 	// 才触发重读，那段时间图标上显示的是绿色 ON —— 用户以为锁着，桥那边却一切正常。
 	await syncHardLock();

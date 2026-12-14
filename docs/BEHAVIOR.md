@@ -256,6 +256,20 @@ Chrome 对非前台标签页的 `setTimeout` 强制钳制到 ≥1s。长任务�
 | 边界 | 这是**建议性隔离**，不是所有权锁：跨会话看同一页显式传 tabId 即可，无需解锁。硬性归属（borrow/return + 用户仲裁）留给扩展侧那一版 |
 | 查询 | `browser_sessions` list 列出全部会话（最近活跃在前）与工作标签页、调用数；release 清掉自己的。纯本地 ⇒ 只读档可用 |
 
+## 多浏览器实例（v1.8.0，issue #22）
+
+同一个 dsh 会话可以**同时**驱动多个 Chrome profile（工作号 / 个人号、测试号 / 正式号），按实例路由命令，不用退出登录来回切。
+
+- **身份**：扩展首次启动生成一个 id 落 `chrome.storage.local`，浏览器重启、扩展重载都不变；hello 帧带 `instance: {id, label}`。label 是用户在弹窗「高级 → 实例名称」里填的名字，**改名不换 id、也不重连**（同一个 socket 上重报一次 hello）。零新权限。
+- **路由**：`instance` 参数接受 label（大小写不敏感）、完整 id、或**唯一** id 前缀。优先级依次是 路由键 → 完整 id → label → 前缀，每一档命中多个就报错，**绝不挑一个最像的**。
+- **fail-closed**：多实例在线而调用没给 `instance` ⇒ `instance_required`，**命令零派发**；名称/前缀有歧义或对不上 ⇒ `instance_not_found` 并列出候选。单实例时不写 `instance` 的行为与 v1.7.7 逐字一致。
+- **`tabId` 是实例内的**：多实例时每条带 `tabId` 的命令也要带 `instance`。桥不跨实例猜 tabId 属于谁——两个浏览器都有 tab 7，猜错就是把操作打进另一个登录态。
+- **会话工作页是 `(instance, tabId)` 对**：某会话在 A 上收养 tab 42，之后切到 B 调用时**不会**把 42 注入过去（v1.7.6 的单值记录在这里会串号）。上下文跟着最近一次调用走，要在另一个实例上指定页就显式传 `tabId`。
+- **老扩展**（hello 无 `instance`）进 `legacy` 单槽，保留「后连替换先连」的旧语义——两个匿名浏览器无法区分，静默复用会让「这条点击落在哪个浏览器」无法回答。它可以和新实例并存，用 `instance:"legacy"` 点名。
+- **掉线隔离**：某个实例断开只失败**它自己**的在途命令（`link_lost`），其它实例照常；能力闸门（`extension_outdated`）读的是**目标实例**的 hello，不是「最后连上的那个」。
+- **观测面**：`/api/status` 增 `instances[]`；**单实例时** `hello` / `connectedAt` / `extensionProtocol` 照旧填（老调用者看不到差别），**多实例时留空**、以 `instances` 为准（两个不同的 hello 争不了一个字段）。`browser_info` 多实例且没指定时直接返回清单、**不碰任何浏览器**——这正是模型发现自己没指定目标的那一步。
+- **审计**：条目带 `instance` 字段，`browser_audit` 可按它过滤（那是过滤日志，不是路由，不联系任何浏览器）。
+
 ## 快照分页（`browser_snapshot`，v1.7.7）
 
 大页面元素多，一条快照塞不进模型预算。分页在**插件侧**完成——扩展的快照命令一直没有 offset 参数，但回执里一直带 `total`：
@@ -266,7 +280,7 @@ Chrome 对非前台标签页的 `setTimeout` 强制钳制到 ≥1s。长任务�
 | 回执 | `offset`（本次起点）、`total`（页面可操作元素总数，扩展报什么记什么）、`returned`（窗口里实际有多少条）、`nextOffset`（窗口内还有下一批时才给）、`hasMore` |
 | 页面窗口上限 | `total > returned` 表示页面比扩展给的窗口大：页头如实写「this extension returns at most N-item windows」并指向 `browser_find`/`browser_read`；不假装分页能翻到底 |
 | 越界 | `offset` 越过窗口：空页、不报错，页头点名 offset；窗口耗尽时不再给 `nextOffset`（避免模型原地打转） |
-| ref 的作用域 | ref 是**本次调用**的快照编号：翻页拿到的 ref 直接用于 click/type 有效；两次调用之间页面变了，旧 ref 可能失效——要稳定引用就一次调用里拿到再操作 |
+| ref 的作用域 | ref 是**某一次快照**的编号，不是页面上永久的名字。v1.8.2 起带**代次**（见下节）：翻页拿到的 ref 直接用于 click/type 有效；被后来的快照取代之后，旧 ref 会被明确拒绝而不是点错元素 |
 | total 缺失 | 更老的扩展不报 `total` ⇒ 回执省略该字段，页头写「N available」，不编造页总数 |
 
 ## 标签隔离：没有工作标签就自开一个（v1.7.15）
@@ -297,6 +311,43 @@ Chrome 对非前台标签页的 `setTimeout` 强制钳制到 ≥1s。长任务�
 | 无结果 | Google 自己说没匹配时返回 `noResults: true` + `resultCount: 0`（这是真实的空集，不是失败） |
 | 策略 | `readOnly: true` 下和别的写命令一样被闸门拒绝（它要开标签/导航/跑脚本）；`allowScript: false` 时 `eval` 被拒 ⇒ 搜索也会失败并说明原因 |
 | 重试 | 非幂等（会导航当前工作标签）：超时/掉线按写命令报 `unknown`，提示先 `browser_read` 看落地在哪一页再决定 |
+## ref 代次（`browser_snapshot` / click / type，v1.8.2）
+
+ref 是页面状态（一个 DOM 属性），而每次快照都会清空并重新编号。所以「快照 #1 给你的 `e3`」在快照 #2 之后就指向了另一个元素——**这不是谁犯错，只要多取一次快照就会发生**，多 agent 盯同一个标签页时尤其容易。
+
+| 维度 | 行为 |
+|---|---|
+| 属性形态 | 扩展把代次写进属性值：`data-dsh-ref="g2:e3"`。代次跟着页面状态走，不会出现「属性还在、编号已被别人改过」的错位 |
+| 模型可见的 ref | **不变**，仍是 `e3`。代次只活在属性与插件内部，模型不需要知道 |
+| 插件如何带代次 | 记住**本会话**在该 (浏览器, 标签页) 上看到的代次，`browser_click` / `browser_type` 传 `ref` 时把它拼进选择器 |
+| 过期 ref | 扩展在**发出任何命令之前**拒绝，报 `stale ref: e3 belongs to snapshot #1 … current is #2 … Re-run browser_snapshot`。不给「element not found」这种看不出原因的错误，更不会点错地方 |
+| 回执 | `browser_snapshot` 多一个 `refGeneration` 字段（整数），便于排查「这个 ref 是哪一次快照的」 |
+| 老插件兼容 | 1.8.2 之前的插件发裸 `data-dsh-ref="e3"`，扩展**按当前代次**解释——**只升级扩展不会打断老插件**。没有会话身份（HTTP 面）同样走裸 ref，语义与从前一致 |
+| 没快照过的标签页 | 不会编造代次：裸 ref 原样下传，页面如实回「没有匹配」 |
+
+## 冻结与在途命令（v1.8.3）
+
+本地硬锁（弹窗「锁定」）是用户手上的 panic switch，它必须对**已经在跑**的命令也有效，否则「按下去一切停了」就是假的。
+
+| 维度 | 行为 |
+|---|---|
+| 在途复查 | `browser_wait` 的轮询每一圈都重看锁状态，冻结即中止并报 `locked_by_user`（`not_started`：这次调用没有向页面发出任何操作） |
+| 不答的页面 | `Runtime.evaluate` 在一个 1s 分片内没回来就当作「页面没应答」；连续两次 ⇒ 报一条可操作的错误（多半是 `policy:"manual"` 的弹窗挡住渲染器，提示先 `browser_dialog policy:"accept"`），**不会**一直挂着等桥超时 |
+| 冻结优先 | 页面卡死且用户同时冻结时，报的是「用户锁定」，不是「页面没应答」 |
+| 边界 | 分片保护目前只在 `wait` 上。`click` / `type` / `find` / `snapshot` 单步很短，仍会 await 一个被弹窗挡住的渲染器直到桥超时——这一条记在 CHANGELOG 的「仍未做」里 |
+
+## 冻住的渲染器（v1.8.4）
+
+原生弹窗（`alert` / `confirm` / `prompt` / `beforeunload`）在 `policy:"manual"` 下**故意留着不答**，渲染进程随之停住：`Runtime.evaluate` 的 Promise 永不 settle。
+
+| 维度 | 行为 |
+|---|---|
+| 每次调用的截止时间 | `DBG_TIMEOUT_MS` = 10s。超了立刻失败，错误码 `cdp_timeout`，不再等桥的 60s 兜底 |
+| 归因 | 扩展记住哪些标签页有未应答弹窗；超时时直接说「弹窗挡住了渲染器」并指向 `browser_dialog policy:"accept"` |
+| 清账 | 用户在浏览器里自己关掉弹窗（`Page.javascriptDialogClosed`）或切回 accept/dismiss 都会清掉这条标记，不会一直冤枉该标签页 |
+| 释放 | `browser_dialog` 改回 `accept`/`dismiss` 时会对每个阻塞标签页发 `Page.handleJavaScriptDialog`；回执带 `blockedTabs` |
+| 不许重放 | 超时**不**走 `cdp_detached` 的重连重放路径。重放一条已部分生效的命令会让副作用发生两次（点两下、重复输入） |
+| `wait` 的区别 | `wait` 仍用它自己 1s 的分片（v1.8.3），比 10s 更紧，且每圈复查冻结状态 |
 
 ## 兼容契约（插件升级 × 旧扩展）
 

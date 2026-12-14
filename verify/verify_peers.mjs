@@ -15,8 +15,13 @@
 // 只钉精确版本（`"0.2.0-rc.2"`）则反过来死在 1)：dsh 0.1.7 / 0.2.1 宿主上门禁直接判不兼容。
 //
 // 所以能同时过两关的写法只有一种：**精确钉版 `||` 宽范围**——
-// `"0.2.0-rc.2 || >=0.1.0-rc.1 <0.3.0-0"`。实测：包管理器 maxSatisfying 得到 0.2.0-rc.2，
-// 宿主门禁对 0.1.2-rc.1 / 0.1.7-rc.2 / 0.2.0-rc.2 / 0.2.1-alpha.2 全过。
+// `"0.2.0-rc.2 || >=0.1.0-rc.1 <0.4.0-0"`。实测：包管理器 maxSatisfying 得到 0.2.0-rc.2，
+// 宿主门禁对 0.1.2-rc.1 / 0.1.7-rc.2 / 0.2.0-rc.2 / 0.2.1-alpha.2 / 0.3.0-rc.1 全过。
+//
+// v1.8.5-custom.1 抬了一次 ceiling（`<0.3.0-0` → `<0.4.0-0`）：0.3.0-rc.1 宿主会拿自己的
+// 版本号去过上面那个范围，上限卡在 0.3.0-0 时 `satisfies('0.3.0-rc.1', …)` 为 false，
+// 整个 bundle 被判 `incompatible-version` 跳过。锚点支 `0.2.0-rc.2` 保持不动——
+// 换掉它等于同时放弃第 2) 关，包管理器会解析不到任何已发布版本。
 import { readFile } from "node:fs/promises";
 import semver from "semver";
 
@@ -27,7 +32,7 @@ const check = (name, ok, detail = "") => {
 };
 
 /** 本插件声称兼容、且实测过（假宿主形状 + 特性探测）的宿主世代。抬 ceiling 是一次有意的决定。 */
-const SUPPORTED_HOSTS = ["0.1.2-rc.1", "0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-alpha.2"];
+const SUPPORTED_HOSTS = ["0.1.2-rc.1", "0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-alpha.2", "0.3.0-rc.1"];
 /** 宿主注入的包：必须是 peer，且只有 @deepseek-ai/dsh* 会被门禁检查。 */
 const HOST_OWNED = ["@deepseek-ai/cordis", "@deepseek-ai/dsh-tools", "@deepseek-ai/dsh-settings", "@deepseek-ai/dsh-invariants"];
 /** 跟着包一起发的纯工具库：官方插件（dsh-persona / dsh-skill）都放 dependencies。 */
